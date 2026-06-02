@@ -10,6 +10,12 @@
 #   bash setup.sh
 set -euo pipefail
 
+# Git Bash / MSYS on Windows rewrites any arg that looks like a Unix path
+# (e.g. /subscriptions/<id>/...) into a Windows path before passing it to az,
+# which breaks ARM resource IDs. Disable that conversion globally.
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL='*'
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 . "${SCRIPT_DIR}/env.sh"

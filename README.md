@@ -19,7 +19,6 @@ SSH-tunnel side, but provisions in ~5 minutes instead of 4–6 hours).
 ## Run
 
 ```bash
-cd aca-ssh-repro
 az account set -s <your-sub-id>
 bash setup.sh
 ```
@@ -31,26 +30,100 @@ End-to-end takes ~10–15 minutes (most of it the ACA environment provision).
 az containerapp logs show -n aca-ssh-repro -g rg-acassh-repro --type console --follow
 ```
 
-## Test the tunnel
-The Container App uses **internal** ingress: the FQDN only resolves inside the VNet. Options:
-- Deploy a small jumpbox VM in `vnet-repro` and ssh from there.
-- Or temporarily flip ingress external + lock to your IP:
-  ```bash
-  az containerapp ingress update -g rg-acassh-repro -n aca-ssh-repro --type external
-  MYIP=$(curl -s https://api.ipify.org)
-  az containerapp ingress access-restriction set -g rg-acassh-repro -n aca-ssh-repro \
-    --rule-name only-me --ip-address $MYIP/32 --action Allow
-  ```
+## Test the tunnel (from a dev laptop, no VPN)
 
-Then (replace `<sql-fqdn>` with the value setup.sh printed):
+The Container App uses **external TCP ingress on port 22**, so any dev with `ssh`
+and `az` can tunnel in. Auth to SQL is **Entra-only** (no SQL password) — devs use
+their own `az login` token.
+
+`setup.sh` prints the exact `APP_FQDN` and `SQL_FQDN` at the end; the snippets
+below assume the defaults from `env.sh`.
+
+> ⚠️ **SNI quirk.** Azure SQL routes by TLS Server Name Indication. Connecting to
+> the literal `127.0.0.1` makes the gateway reply `Database 'appdb' on server
+> '127' is not currently available`. Fix it one of two ways:
+> (A) add a hosts entry mapping the real FQDN → `127.0.0.1`, or
+> (B) pass `HostNameInCertificate=<real-fqdn>` in the connection string
+> (Microsoft.Data.SqlClient / .NET only).
+> The snippets below use option A.
+
+### Linux / macOS / WSL (bash)
+
 ```bash
-APP_FQDN=$(az containerapp show -g rg-acassh-repro -n aca-ssh-repro --query properties.configuration.ingress.fqdn -o tsv)
-SQL_FQDN=<sql-fqdn>
+APP_FQDN=$(az containerapp show -g rg-acassh-repro -n aca-ssh-repro \
+  --query properties.configuration.ingress.fqdn -o tsv)
+SQL_FQDN=sqlrepro17142.database.windows.net   # from setup.sh output
 
-ssh -i keys/tunnel_client -N -T -L 1433:${SQL_FQDN}:1433 tunneluser@${APP_FQDN}
+# 1) start the tunnel (background)
+ssh -i keys/tunnel_client -o StrictHostKeyChecking=accept-new \
+    -N -L 11433:${SQL_FQDN}:1433 tunneluser@${APP_FQDN} &
 
-# in another shell:
-sqlcmd -S 127.0.0.1,1433 -U sqladminuser -P 'P@ssw0rd-ChangeMe-9182!' -d appdb -Q "SELECT @@VERSION"
+# 2) hosts entry so TLS SNI = real FQDN, traffic still goes to localhost
+echo "127.0.0.1 ${SQL_FQDN}" | sudo tee -a /etc/hosts
+
+# 3) get an Entra token + query
+TOKEN=$(az account get-access-token --resource https://database.windows.net/ \
+        --query accessToken -o tsv)
+sqlcmd -S "${SQL_FQDN},11433" -d appdb -G --access-token "${TOKEN}" \
+       -Q "SELECT SUSER_SNAME() AS [user], DB_NAME() AS db, @@VERSION AS ver"
+```
+
+### Windows (PowerShell)
+
+```powershell
+$AppFqdn = az containerapp show -g rg-acassh-repro -n aca-ssh-repro `
+  --query properties.configuration.ingress.fqdn -o tsv
+$SqlFqdn = 'sqlrepro17142.database.windows.net'   # from setup.sh output
+
+# 1) start the tunnel (background job)
+Start-Job -Name sshtun -ScriptBlock {
+  param($app) ssh -i keys\tunnel_client -o StrictHostKeyChecking=accept-new `
+    -N -L 11433:$using:SqlFqdn:1433 tunneluser@$app
+} -ArgumentList $AppFqdn | Out-Null
+
+# 2) hosts entry (needs admin) — maps SqlFqdn -> 127.0.0.1
+$tmp = "$env:TEMP\add-hosts.ps1"
+@"
+`$path = 'C:\Windows\System32\drivers\etc\hosts'
+Add-Content -Path `$path -Value "`r`n127.0.0.1 $SqlFqdn"
+"@ | Set-Content -Path $tmp -Encoding ASCII
+Start-Process powershell.exe -Verb RunAs -Wait `
+  -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$tmp
+ipconfig /flushdns | Out-Null
+
+# 3) Entra token + query (no browser, uses your existing az session)
+$token = az account get-access-token --resource https://database.windows.net/ `
+         --query accessToken -o tsv
+Install-Module SqlServer -Scope CurrentUser -Force   # one-time
+Invoke-Sqlcmd -ServerInstance "$SqlFqdn,11433" -Database appdb -AccessToken $token `
+  -Query "SELECT SUSER_SNAME() AS [user], DB_NAME() AS db, @@VERSION AS ver"
+```
+
+### Tear down the local-only state (no Azure changes)
+
+```powershell
+# kill the tunnel
+Get-Job -Name sshtun -ErrorAction SilentlyContinue | Stop-Job -PassThru | Remove-Job
+# remove the hosts line (needs admin)
+$tmp = "$env:TEMP\rm-hosts.ps1"
+@"
+`$path = 'C:\Windows\System32\drivers\etc\hosts'
+(Get-Content `$path) | Where-Object { `$_ -notmatch '$SqlFqdn' } | Set-Content `$path
+"@ | Set-Content -Path $tmp -Encoding ASCII
+Start-Process powershell.exe -Verb RunAs -Wait `
+  -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$tmp
+ipconfig /flushdns | Out-Null
+```
+
+### Locking access down
+
+ACA ingress is public on :22 by default. Restrict it to known IPs once the team
+knows their egress ranges:
+
+```bash
+MYIP=$(curl -s https://api.ipify.org)
+az containerapp ingress access-restriction set -g rg-acassh-repro -n aca-ssh-repro \
+  --rule-name only-me --ip-address ${MYIP}/32 --action Allow
 ```
 
 ## Cleanup

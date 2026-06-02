@@ -1,0 +1,22 @@
+Port 22
+ListenAddress 0.0.0.0
+Protocol 2
+
+PermitRootLogin no
+PasswordAuthentication no
+PubkeyAuthentication yes
+AllowUsers tunneluser
+AuthorizedKeysFile .ssh/authorized_keys
+
+AllowTcpForwarding yes
+GatewayPorts no
+PermitTunnel no
+X11Forwarding no
+AllowAgentForwarding no
+PermitTTY no
+
+TCPKeepAlive yes
+ClientAliveInterval 30
+ClientAliveCountMax 3
+
+LogLevel VERBOSE

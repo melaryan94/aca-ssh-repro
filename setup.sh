@@ -280,9 +280,17 @@ Tail logs:
   az containerapp logs show -n ${APP} -g ${RG} --type console --follow
 
 To SSH-tunnel into the DB from ANY external dev laptop (no VPN):
-  ssh -i keys/tunnel_client -N -T -L 1433:${SQL_HOST}:1433 tunneluser@${APP_FQDN}
+  ssh -i keys/tunnel_client -N -L 11433:${SQL_HOST}:1433 tunneluser@${APP_FQDN}
 
-Then connect using your Entra credentials (no SQL password): e.g.
-  sqlcmd -S 127.0.0.1,1433 -d ${SQL_DB} --authentication-method ActiveDirectoryInteractive -Q "SELECT @@VERSION"
+Then query using your Entra credentials (no SQL password). Azure SQL routes by
+TLS SNI, so connect using the REAL FQDN (not 127.0.0.1). Either:
+  (a) Linux/macOS/WSL: add a hosts entry so the FQDN resolves to 127.0.0.1:
+      echo "127.0.0.1 ${SQL_HOST}" | sudo tee -a /etc/hosts
+      TOKEN=\$(az account get-access-token --resource https://database.windows.net/ --query accessToken -o tsv)
+      sqlcmd -S "${SQL_HOST},11433" -d ${SQL_DB} -G --access-token "\$TOKEN" \\
+        -Q "SELECT SUSER_SNAME(), DB_NAME(), @@VERSION"
+
+  (b) Windows PowerShell: see README.md "Test the tunnel" for the elevated
+      hosts-file edit + Invoke-Sqlcmd -AccessToken snippet.
 -------------------------------------------------------------------
 EOF
